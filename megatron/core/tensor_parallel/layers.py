@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 # Parts of the code here are adapted from PyTorch
 # repo: https://github.com/pytorch/pytorch
@@ -55,7 +55,11 @@ except ImportError:
 
 try:
     import transformer_engine  # pylint: disable=unused-import
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
+
+    # TE 3 dropped this optional placeholder, while earlier releases reuse it.
+    from transformer_engine.pytorch.module import base as te_base
+
+    get_dummy_wgrad = getattr(te_base, "get_dummy_wgrad", None)
 
     HAVE_TE = True
 except ImportError:
@@ -120,7 +124,14 @@ def copy_gtp_attributes(destination, source):
     dedup tags for ``param_is_not_gtp_duplicate``, the checkpoint replica group, and
     ``pad_length``/``group`` for ``gtp_local_pad_zero_count``. The latter two must both be
     present or padding exclusion silently returns 0."""
-    for attr in ("is_gtp_weight_remat", "allreduce", "gtp_replica_group", "pad_length", "group"):
+    for attr in (
+        "is_gtp_weight_remat",
+        "allreduce",
+        "gtp_replica_group",
+        "pad_length",
+        "group",
+        "gtp_replicated_optimizer_sharded",
+    ):
         if hasattr(source, attr):
             setattr(destination, attr, getattr(source, attr))
 
@@ -137,7 +148,12 @@ def param_is_not_gtp_duplicate(param, gtp_group=None, expert_gtp_group=None):
     module's ``gtp_remat`` group in its HyperCommGrid and never initializes the MPU globals)
     reads rank 0 on every rank there, which keeps every replicated param on every peer.
     """
-    if getattr(param, "is_gtp_weight_remat", False):
+    # Only optimizer-owned tensors are passed by grad-norm and zero-count callers.
+    # With full-domain ownership a replicated weight has a single state/gradient
+    # owner, which need not be GTP rank zero.
+    if getattr(param, "is_gtp_weight_remat", False) or getattr(
+        param, "gtp_replicated_optimizer_sharded", False
+    ):
         return True
     is_expert = not getattr(param, "allreduce", True)
     group = expert_gtp_group if is_expert else gtp_group
@@ -460,8 +476,12 @@ class VocabParallelEmbedding(torch.nn.Module):
         """Whether the backward adds the weight gradient into ``main_grad`` itself.
 
         With ``gradient_accumulation_fusion``, for a weight whose ``main_grad`` is owned by
-        Megatron's DDP (not Megatron-FSDP, GTP or ``zero_out_wgrad``, which mixes the gradients
-        of a weight shared on one stage through ``param.grad``).
+        Megatron's DDP (not Megatron-FSDP or a materialized GTP weight).
+        Shared weights may retain ``zero_out_wgrad``: this backward returns a zero
+        placeholder, so DDP can still add real ``param.grad`` contributions from
+        other consumers without adding the fused embedding gradient twice. Each
+        embedding use accumulates directly in ``main_grad`` rather than first
+        summing shared-use gradients in the parameter dtype.
         """
         return (
             self.config.gradient_accumulation_fusion
@@ -470,7 +490,6 @@ class VocabParallelEmbedding(torch.nn.Module):
             and torch.is_grad_enabled()
             and hasattr(weight, "main_grad")
             and hasattr(weight, "grad_added_to_main_grad")
-            and not getattr(weight, "zero_out_wgrad", False)
             and not hasattr(weight, "__fsdp_param__")
         )
 
@@ -904,7 +923,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 # dummy grad_weight tensor to prevent backward hooks from being run
                 # in a background thread.
                 if getattr(weight, "zero_out_wgrad", False):
-                    if HAVE_TE:
+                    if HAVE_TE and get_dummy_wgrad is not None:
                         # get_dummy_wgrad function in TE enables reuse of single dummy wgrad buffer
                         # across different layers/microbatches. The function accepts shape as list.
                         grad_weight = get_dummy_wgrad(
@@ -918,7 +937,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                             requires_grad=False,
                         )
                 else:
-                    if HAVE_TE:
+                    if HAVE_TE and get_dummy_wgrad is not None:
                         grad_weight = get_dummy_wgrad(list(weight.main_grad.shape), input.dtype)
                     else:
                         grad_weight = torch.empty(
@@ -1385,6 +1404,8 @@ class ColumnParallelLinear(torch.nn.Module):
             - bias
 
         """
+        gtp_remat_size = self.gtp_remat_size
+        gradient_accumulation_fusion = self.gradient_accumulation_fusion
         if weight is None:
             if self.weight is None:
                 raise RuntimeError(
@@ -1399,6 +1420,12 @@ class ColumnParallelLinear(torch.nn.Module):
             # generalized_tensor_parallelism -> tensor_parallel/__init__ -> layers).
             from megatron.core.tensor_parallel.gtp_api import is_gtp_param
 
+            if gtp_remat_size > 1 and not is_gtp_param(weight):
+                # A materialized override already owns the full TP-local slice.
+                # Its autograd edge sends wgrad to the GTP owner.
+                gtp_remat_size = 1
+                if not hasattr(weight, "main_grad"):
+                    gradient_accumulation_fusion = False
             if weight.shape != expected_shape and not is_gtp_param(weight):
                 raise RuntimeError(
                     f"supplied weight's shape is {tuple(weight.shape)}, "
@@ -1440,7 +1467,7 @@ class ColumnParallelLinear(torch.nn.Module):
             input=input_parallel,
             weight=weight,
             bias=bias,
-            gradient_accumulation_fusion=self.gradient_accumulation_fusion,
+            gradient_accumulation_fusion=gradient_accumulation_fusion,
             allreduce_dgrad=allreduce_dgrad,
             sequence_parallel=False if self.explicit_expert_comm else self.sequence_parallel,
             grad_output_buffer=(
@@ -1452,7 +1479,7 @@ class ColumnParallelLinear(torch.nn.Module):
                 else None
             ),
             tp_group=self.tp_group,
-            gtp_remat_size=self.gtp_remat_size,
+            gtp_remat_size=gtp_remat_size,
             output_dtype=self.output_dtype if output_dtype is None else output_dtype,
         )
 

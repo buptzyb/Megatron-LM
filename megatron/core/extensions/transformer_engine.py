@@ -3115,6 +3115,14 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 )
 
             _set_expert_parameter_attributes(self, original_parallel_mode, use_expert_pgs)
+            if config.moe_megakernel_backend == "te":
+                # The TE grouped parameter owns the whole local expert stack.
+                # Keep the expert matrix axis for per-matrix Muon updates.
+                if not self.single_grouped_weight or self.weight.ndim != 3:
+                    raise ValueError("TE MoE requires one rank-3 grouped weight")
+                if self.weight.shape != (num_gemms, output_size, input_size):
+                    raise ValueError("Expected local, unsharded TE grouped expert weights")
+                self.weight.muon_grouped_experts = True
 
             self._register_load_state_dict_pre_hook(
                 type(self)._normalize_grouped_parameter_keys, with_module=True
@@ -4137,12 +4145,17 @@ def te_checkpoint(
 
     def forward_func_without_recomputed_observations(*forward_args, **forward_kwargs):
         nonlocal initial_forward
-        if initial_forward:
-            initial_forward = False
-            return forward_func(*forward_args, **forward_kwargs)
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            suppress_fine_grained_offload,
+        )
 
-        with suspend_tensor_observations():
-            return forward_func(*forward_args, **forward_kwargs)
+        with suppress_fine_grained_offload():
+            if initial_forward:
+                initial_forward = False
+                return forward_func(*forward_args, **forward_kwargs)
+
+            with suspend_tensor_observations():
+                return forward_func(*forward_args, **forward_kwargs)
 
     if is_te_min_version("1.5.0"):
         return checkpoint(
@@ -4414,6 +4427,10 @@ try:
     except ImportError:
         _get_workspace = None
 
+    # TE 3 removed the split-accumulator keyword. Older implementations
+    # still expose the switch. Preserve their previous arithmetic explicitly.
+    _gemm_split_option = "use_split_accumulator" in inspect.signature(general_gemm).parameters
+
     def te_general_gemm(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -4438,19 +4455,20 @@ try:
         kwargs = dict(
             out_dtype=out_dtype,
             quantization_params=None,
-            gelu=None,
+            gelu=False,
             gelu_in=None,
             accumulate=accumulate,
             layout=layout,
             out=out,
             bias=bias,
-            use_split_accumulator=False,
             grad=grad,
             ub=None,
             ub_type=None,
             extra_output=None,
             bulk_overlap=False,
         )
+        if _gemm_split_option:
+            kwargs["use_split_accumulator"] = False
         if _get_workspace is not None:
             kwargs["workspace"] = _get_workspace()
         return general_gemm(A, B, **kwargs)

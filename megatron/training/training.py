@@ -1647,10 +1647,9 @@ def num_floating_point_operations(
     Args:
         model_config: Model configuration containing the resolved TransformerConfig.
         sequence_length: Actual data/decoder length, distinct from position capacity.
-        batch_size: Global batch size (samples per iteration). Only used to
-            compute the default token counts for the BSHD path -- with THD
-            both ``total_real_tokens_in_batch`` and ``seqlen_squared_sum_in_batch``
-            are passed in explicitly and ``batch_size`` is irrelevant.
+        batch_size: Global input samples per iteration, used for default BSHD
+            token counts. GLM-5.4 also uses it as the pre-packing document count
+            to recover exact causal pair counts from the two real-length moments.
         seqlen_squared_sum_in_batch: ``sum_i(L_i ** 2)`` across all REAL
             (unpadded) sub-sequences in the global batch. Drives the
             core-attention L^2 FLOPs. For BSHD this equals
@@ -1680,10 +1679,21 @@ def num_floating_point_operations(
             ``validate_vision_flops_metadata`` validated (``count_vision_model_flops``
             and the ``vision_*`` fields). ``None`` excludes the vision encoder.
     """
+    transformer_cfg = model_config.transformer
+    if getattr(transformer_cfg, "glm54_release_gate", False):
+        from megatron.training.logging.glm54_flops import glm54_useful_flops
+
+        return glm54_useful_flops(
+            model_config,
+            batch_size,
+            total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch,
+            estimate_length=sequence_length,
+        )
+
     from megatron.core.activations import situlu
     from megatron.training.vocab_utils import model_vocab_size
 
-    transformer_cfg = model_config.transformer
     llm_seq_length = sequence_length
     group_query_attention = transformer_cfg.num_query_groups != transformer_cfg.num_attention_heads
     swiglu = transformer_cfg.gated_linear_unit and transformer_cfg.activation_func is torch.nn.functional.silu
@@ -5482,9 +5492,13 @@ def train_step(
 
 
 def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
-    """Return tracker slots and active CSA indexer modules for loss logging."""
+    """Return tracker capacity and the number of contributing indexer calls."""
     transformer_cfg = model_config.transformer
     tracker_layers = transformer_cfg.num_layers + (transformer_cfg.mtp_num_layers or 0)
+    if getattr(transformer_cfg, "glm54_release_gate", False):
+        from megatron.training.logging.glm54_flops import glm54_indexer_layers
+
+        return tracker_layers, len(glm54_indexer_layers(transformer_cfg))
     if transformer_cfg.csa_compress_ratios is None:
         return tracker_layers, None
 
@@ -5505,6 +5519,14 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
         indexer_layers = sum(ratio == 4 for ratio in ratios[:tracker_layers])
 
     return tracker_layers, 0 if transformer_cfg.csa_dense_mode else indexer_layers
+
+
+def metric_data_parallel_group(pg_collection):
+    """Include GTP ranks that own distinct samples in the metric reduction."""
+    full = getattr(pg_collection, "dp_gtp_remat", None)
+    if full is not None and get_pg_size(full) != get_pg_size(pg_collection.dp):
+        return full
+    return pg_collection.dp
 
 
 def training_log(
@@ -5831,15 +5853,27 @@ def training_log(
         dynamic_cp_parent_group = None
         if dsa_metric_pg_collection is not None:
             pp_group = dsa_metric_pg_collection.pp
-            dp_group = dsa_metric_pg_collection.dp
+            dp_group = (
+                (
+                    getattr(dsa_metric_pg_collection, "dp_gtp_remat", None)
+                    or dsa_metric_pg_collection.dp
+                )
+                if dsa_transformer_cfg.dynamic_context_parallel
+                else metric_data_parallel_group(dsa_metric_pg_collection)
+            )
         if dsa_transformer_cfg.dynamic_context_parallel:
             if dsa_metric_pg_collection is not None:
-                dynamic_cp_parent_group = dsa_metric_pg_collection.dp_cp
+                dynamic_cp_parent_group = (
+                    getattr(dsa_metric_pg_collection, "dp_cp_gtp_remat", None)
+                    or dsa_metric_pg_collection.dp_cp
+                )
             else:
                 # Legacy training entry points without a process-group collection.
                 dynamic_cp_parent_group = mpu.get_data_parallel_group(with_context_parallel=True)
         tracked_layers = dsa_transformer_cfg.num_layers + (dsa_transformer_cfg.mtp_num_layers or 0)
-        if dsa_transformer_cfg.csa_compress_ratios is not None:
+        if getattr(dsa_transformer_cfg, "glm54_release_gate", False):
+            tracked_layers, num_indexer_layers = _get_indexer_logging_layer_counts(cfg.model)
+        elif dsa_transformer_cfg.csa_compress_ratios is not None:
             compress_ratios = dsa_transformer_cfg.csa_compress_ratios
             if not is_hybrid_model(cfg.model):
                 compress_ratios = [
@@ -5969,6 +6003,11 @@ def training_log(
         if learning_rate is not None:
             log_string += f' learning rate: {learning_rate:.6E} |'
         log_string += f' global batch size: {batch_size:5d} |'
+        if cfg.model.transformer.glm54_release_gate:
+            depth = cfg.model.transformer.loop_iterations
+            log_string += f' loop depth: {depth} |'
+            if wandb_writer:
+                wandb_writer.log({'loop depth': depth}, iteration)
 
         # OTel: snapshot the accumulator state BEFORE it is torn down. The loop directly
         # below zeroes each loss tensor when should_reset, and the should_reset block
@@ -6074,15 +6113,21 @@ def training_log(
             # Report memory after optimizer state has been initialized.
             if torch.distributed.get_rank() == 0:
                 num_microbatches = get_num_microbatches()
-                report_theoretical_memory(
-                    cfg,
-                    sequence_length=args.seq_length,
-                    micro_batch_size=cfg.train.micro_batch_size,
-                    data_parallel_size=cfg.get_data_parallel_size(),
-                    world_size=safe_get_world_size(),
-                    num_microbatches=num_microbatches,
-                    verbose=True,
-                )
+                if getattr(args, "loop_architecture", "none") == "none":
+                    report_theoretical_memory(
+                        cfg,
+                        sequence_length=args.seq_length,
+                        micro_batch_size=cfg.train.micro_batch_size,
+                        data_parallel_size=cfg.get_data_parallel_size(),
+                        world_size=safe_get_world_size(),
+                        num_microbatches=num_microbatches,
+                        verbose=True,
+                    )
+                else:
+                    print_rank_0(
+                        "Static-depth theoretical memory is unavailable for loop models; "
+                        "measured CUDA peaks follow."
+                    )
             report_memory(
                 f'(after {iteration} iterations)',
                 process_group=pg_collection.dp if pg_collection is not None else None,
@@ -6505,6 +6550,8 @@ def post_training_step_callbacks(
             if prof.execution_trace_observer is not None:
                 prof.execution_trace_observer.unregister_callback()
         else:
+            # Complete work on graph and communication streams before stopping capture.
+            torch.cuda.synchronize()
             torch.cuda.check_error(torch.cuda.cudart().cudaProfilerStop())
             if nsys_nvtx_context is not None:
                 nsys_nvtx_context.__exit__(None, None, None)
@@ -6686,6 +6733,37 @@ def _resolve_thd_static_batch_pg_collection(pg_collection, model_pg_collection=N
             required_pgs=["tp", "pp", "cp", "tp_cp", "dynamic_cp", "dynamic_tp_cp"]
         )
     return pg_collection
+
+
+def _with_gtp_visit_prefetch(schedule, agreement_group):
+    """Discover the serial schedule once, then replay it in eager mode or at graph capture."""
+    from megatron.core.tensor_parallel.gtp_visits import VisitSchedule
+
+    visits = VisitSchedule()
+
+    @functools.wraps(schedule)
+    def run(*args, **kwargs):
+        if kwargs.get("forward_only", False):
+            return schedule(*args, **kwargs)
+        capturing = torch.cuda.is_current_stream_capturing()
+        with visits.update(kwargs["num_microbatches"], capture=capturing):
+            result = schedule(*args, **kwargs)
+        if not visits.certified:
+            # All ranks must certify the ordered calls before speculative communication.
+            # The discovery update does only demand gathers. Never vote inside a graph.
+            local = torch.tensor(
+                list(bytes.fromhex(visits.signature)),
+                dtype=torch.uint8,
+                device=torch.cuda.current_device(),
+            )
+            signatures = local.new_empty(local.numel() * agreement_group.size())
+            torch.distributed.all_gather_into_tensor(signatures, local, group=agreement_group)
+            if not torch.all(signatures.view(-1, local.numel()) == local).item():
+                raise RuntimeError("Dense GTP weight access sequences differ across ranks")
+            visits.certify(visits.signature)
+        return result
+
+    return run
 
 
 def train(
@@ -6925,6 +7003,13 @@ def train(
     eval_iterations = 0
     # Wrap forward_backward_func for Full iteration CUDA graph
     forward_backward_func = get_forward_backward_func(schedule_pg_collection=pg_collection)
+    if cfg.model.transformer.loop_schedule == "ring":
+        from megatron.core.transformer.loop.ring_pp import forward_backward_loop_ring
+        forward_backward_func = forward_backward_loop_ring
+    if cfg.model.transformer.gtp_visit_prefetch:
+        forward_backward_func = _with_gtp_visit_prefetch(
+            forward_backward_func, torch.distributed.group.WORLD
+        )
     if cfg.model.transformer.cuda_graph_impl == "full_iteration":
         thd_batch_preparation_fn = None
         if args.sequence_packing_scheduler is not None:
@@ -7447,8 +7532,24 @@ def train(
             consume_seqlen_stats_in_iteration()
         )
         packed_sequence_stats = None
-        if getattr(args, 'log_packed_sequence_stats', False):
-            packed_sequence_stats = consume_packed_sequence_stats_in_iteration()
+        if cfg.logger.log_packed_sequence_stats:
+            if cfg.model.transformer.sequence_packing_scheduler is not None:
+                # The scheduler counted original documents before CP sharding,
+                # VPP replay and tail padding. These totals are already global.
+                packed_sequence_stats = {
+                    "packed_sequence/total_tokens": total_real_tokens_in_batch,
+                    "packed_sequence/seqlen_squared_sum": seqlen_squared_sum_in_batch,
+                    "packed_sequence/input_samples": iteration_sequences,
+                }
+                if iteration % cfg.logger.log_interval == 0:
+                    print_rank_last(
+                        f"packed sequence stats iteration {iteration}: "
+                        f"tokens={total_real_tokens_in_batch} "
+                        f"squared_lengths={seqlen_squared_sum_in_batch} "
+                        f"input_samples={iteration_sequences}"
+                    )
+            else:
+                packed_sequence_stats = consume_packed_sequence_stats_in_iteration()
         (
             vision_total_tokens_in_batch,
             vision_seqlen_squared_sum_in_batch,
@@ -7789,6 +7890,9 @@ def evaluate(
         eval_micro_batch_size * cfg.get_batch_parallel_size()
     )
     forward_backward_func = get_forward_backward_func(schedule_pg_collection=pg_collection)
+    if cfg.model.transformer.loop_schedule == "ring":
+        from megatron.core.transformer.loop.ring_pp import forward_backward_loop_ring
+        forward_backward_func = forward_backward_loop_ring
     # Reductions source per-rank groups from the model (encoder rank -> encoder groups).
     eval_pgc = get_attr_wrapped_model(model[0], "pg_collection")
     if eval_pgc is None:

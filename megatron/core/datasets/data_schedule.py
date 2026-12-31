@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025 NVIDIA CORPORATION.  All rights reserved.
 
 import enum
@@ -6,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Type
 
 import torch
 
-from megatron.core.context_parallel import get_batches_on_this_cp_rank
+from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
 from megatron.core.context_parallel.groups import get_valid_dynamic_context_parallel_group_sizes
 from megatron.core.context_parallel_layout import ThdCpRoute, finalize_packed_seq_params
 from megatron.core.datasets.data_schedule_utils import (
@@ -26,6 +27,7 @@ from megatron.core.datasets.data_schedule_utils import (
 from megatron.core.full_cuda_graph import FULL_CUDA_GRAPH_STATIC_METADATA_KEY
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_thd_tail_padding_policy
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_pipeline_rank,
 )
@@ -371,7 +373,7 @@ def prepare_thd_static_batch_for_full_iteration_cuda_graph(
             data_iterator,
             vpp_size=vpp_size,
             mtp_on_this_rank=mtp_on_this_pipeline_rank(
-                config, ignore_virtual=False, vp_stage=vp_stage
+                config, ignore_virtual=False, vp_stage=vp_stage, include_loss_stage=True
             ),
             vp_stage=vp_stage,
             dynamic_cp=dynamic_cp,
@@ -747,13 +749,16 @@ class DpBalancedScheduler(BasePackingScheduler):
         is_first_pp = pp_group.rank() == 0
         is_last_pp = pp_group.rank() == pp_group.size() - 1
         vpp_size = config.virtual_pipeline_model_parallel_size or 1
-        mtp_on_this_pp = mtp_on_this_pipeline_rank(
+        needs_mtp_data = partial(
+            mtp_on_this_pipeline_rank,
             layout=getattr(config, 'pipeline_model_parallel_layout', None),
             mtp_num_layers=getattr(config, 'mtp_num_layers', None),
-            ignore_virtual=True,
             pp_group=pp_group,
             vp_size=vpp_size,
+            shifted_heads=uses_split_mtp_heads(config),
+            include_loss_stage=True,
         )
+        mtp_on_this_pp = needs_mtp_data(ignore_virtual=True)
 
         vpp_needs_data = None
         if vpp_size > 1:
@@ -770,14 +775,7 @@ class DpBalancedScheduler(BasePackingScheduler):
                 vpp_needs_data[-1] = True
             if mtp_on_this_pp:
                 for vp_stage in range(vpp_size):
-                    if mtp_on_this_pipeline_rank(
-                        layout=getattr(config, 'pipeline_model_parallel_layout', None),
-                        mtp_num_layers=getattr(config, 'mtp_num_layers', None),
-                        ignore_virtual=False,
-                        vp_stage=vp_stage,
-                        pp_group=pp_group,
-                        vp_size=vpp_size,
-                    ):
+                    if needs_mtp_data(ignore_virtual=False, vp_stage=vp_stage):
                         vpp_needs_data[vp_stage] = True
 
         # Only TP rank 0 reads data, so a rank that runs out must tell the others
@@ -1016,7 +1014,11 @@ def wrap_data_iterator(
         pg_collection: Caller-owned process groups; must define dp_cp, dp, tp, and pp.
     """
 
-    # GTP_remat peers consume distinct samples, so packing must span them like the rest of DP.
+    # A dense weight group can span CP lanes, independent replicas or both.
+    # Pack over the expanded groups, counting only actual replicas as samples.
+    sharded = getattr(config, "gtp_remat_num_sequence_shards", 1) > 1
+    if sharded and (pg_collection.dp_cp_gtp_remat is None or pg_collection.dp_gtp_remat is None):
+        raise ValueError("Missing expanded DP and DP-with-CP groups for packed GTP")
     dp_cp_group = pg_collection.dp_cp_gtp_remat or pg_collection.dp_cp
     dp_group = pg_collection.dp_gtp_remat or pg_collection.dp
     tp_group = pg_collection.tp
@@ -1030,7 +1032,9 @@ def wrap_data_iterator(
 
     dev = torch.cuda.current_device()
     dp_size = dp_group.size()
-    cp_size = dp_cp_group.size() // dp_size
+    cp_size, remainder = divmod(dp_cp_group.size(), dp_size)
+    if remainder or (sharded and cp_size != config.context_parallel_size):
+        raise ValueError("Inconsistent DP/CP group sizes for sequence packing")
 
     # Convert string to enum
     scheduler_type = config.sequence_packing_scheduler
@@ -1188,7 +1192,25 @@ def get_batch_on_this_rank_for_sequence_packing(
         if isinstance(prefetched_batch, dict) and prefetched_batch.get(
             THD_FULL_ITERATION_STATIC_BATCH_KEY, False
         ):
-            return _unpack_thd_full_iteration_static_batch(prefetched_batch)
+            values = _unpack_thd_full_iteration_static_batch(prefetched_batch)
+            if not return_context_parallel_batch:
+                return values
+            # Hybrid forward consumes the layout-keyed batch API. The graph
+            # loader already partitioned these tensors and finalized the routes.
+            if config is None or config.linear_cp_layout != config.attention_cp_layout:
+                raise ValueError("Static packed hybrid batches require one physical CP layout")
+            tokens, labels, loss_mask, attention_mask, positions, packed, padding_mask = values
+            batch = dict(
+                tokens=tokens,
+                labels=labels,
+                loss_mask=loss_mask,
+                attention_mask=attention_mask,
+                position_ids=positions,
+                padding_mask=padding_mask,
+                cu_seqlens=packed.cu_seqlens_q.unsqueeze(0),
+                cu_seqlens_padded=packed.cu_seqlens_q_padded.unsqueeze(0),
+            )
+            return ContextParallelBatch.from_single_layout(config.linear_cp_layout, batch, packed)
 
     if pg_collection is None:
         raise ValueError("pg_collection is required for sequence packing")
@@ -1418,13 +1440,25 @@ def get_batch_on_this_rank_for_sequence_packing(
     broadcast_tensor(batch['zigzag_cp_min_chunk_size'], tp_src_rank, tp_group)
     broadcast_tensor(batch['local_cp_size'], tp_src_rank, tp_group)
 
+    scalar_metadata = [batch['max_seqlen'].reshape(1), batch['zigzag_cp_min_chunk_size'].reshape(1)]
+    if dynamic_cp:
+        scalar_metadata.append(batch['local_cp_size'].reshape(1))
+    scalar_metadata_host = torch.cat(scalar_metadata).cpu().tolist()
+    max_seqlen = scalar_metadata_host[0]
+    zigzag_cp_min_chunk_size = scalar_metadata_host[1]
+    if zigzag_cp_min_chunk_size < 0 or (
+        not dynamic_cp
+        and config is not None
+        and getattr(config, 'cuda_graph_impl', 'none') == 'full_iteration'
+    ):
+        zigzag_cp_min_chunk_size = None
+    local_cp_size = int(scalar_metadata_host[2]) if dynamic_cp else None
+
     if return_context_parallel_batch:
         if config is None:
             raise ValueError("config is required when returning ContextParallelBatch")
         runtime_cp_group = (
-            dynamic_cp_group_func(group_size=int(batch['local_cp_size'].item()))
-            if dynamic_cp
-            else cp_group
+            dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else cp_group
         )
         batch['dynamic_cp_group'] = runtime_cp_group if dynamic_cp else None
         # The CP batch sharders expect (1, num_seqs + 1) cu_seqlens, as returned by
@@ -1453,6 +1487,21 @@ def get_batch_on_this_rank_for_sequence_packing(
             ),
             tokens_per_sample=None,
         )
+        # The certificate describes this scheduler's final per-document zigzag half-chunks.
+        # Contiguous layouts have a different halo plan. Unknown/zero retain their fallback.
+        zigzag_params = cp_batch.packed_seq_params_by_layout.get("zigzag")
+        if zigzag_params is not None:
+            if zigzag_cp_min_chunk_size and config.sequence_parallel and tp_group.size() > 1:
+                # The per-layout sharder can extend an empty trailing document to make the local
+                # token count divisible by TP. Its shorter half-chunk bounds safe halo offsets.
+                zigzag_cp_min_chunk_size = int(
+                    _refresh_zigzag_cp_certificate(
+                        zigzag_cp_min_chunk_size,
+                        zigzag_params.cu_seqlens_q_padded,
+                        runtime_cp_group.size(),
+                    ).item()
+                )
+            zigzag_params.zigzag_cp_min_chunk_size = zigzag_cp_min_chunk_size
 
         if getattr(config, "cuda_graph_thd_max_packed_sequences", None) is not None:
             # The general batch builder retains TE's physical-offset workaround
@@ -1475,19 +1524,6 @@ def get_batch_on_this_rank_for_sequence_packing(
     padding_mask = batch['padding_mask']
     cu_seqlens = batch['cu_seqlens']
     cu_seqlens_padded = batch['cu_seqlens_padded']
-    scalar_metadata = [batch['max_seqlen'].reshape(1), batch['zigzag_cp_min_chunk_size'].reshape(1)]
-    if dynamic_cp:
-        scalar_metadata.append(batch['local_cp_size'].reshape(1))
-    scalar_metadata_host = torch.cat(scalar_metadata).cpu().tolist()
-    max_seqlen = scalar_metadata_host[0]
-    zigzag_cp_min_chunk_size = scalar_metadata_host[1]
-    if zigzag_cp_min_chunk_size < 0 or (
-        not dynamic_cp
-        and config is not None
-        and getattr(config, 'cuda_graph_impl', 'none') == 'full_iteration'
-    ):
-        zigzag_cp_min_chunk_size = None
-    local_cp_size = int(scalar_metadata_host[2]) if dynamic_cp else None
     runtime_cp_group = dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else None
     runtime_tp_cp_group = (
         _sequence_parallel_tp_cp_group(

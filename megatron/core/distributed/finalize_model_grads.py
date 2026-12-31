@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 from functools import partial
@@ -859,6 +859,10 @@ def _allreduce_replicated_grads_over_gtp_remat_group(
         for name, param in get_attr_wrapped_model(model_chunk, 'named_parameters')():
             if not param.requires_grad or getattr(param, 'is_gtp_weight_remat', False):
                 continue  # GTP-sharded params: their gtp_remat axis is handled by the RS-mean.
+            if getattr(param, 'gtp_replicated_optimizer_sharded', False):
+                # Its DDP bucket already reduced over DP x CP x GTP in one collective.
+                # Adam may own only a slice of this gradient after reduce-scatter.
+                continue
             grad_attr = _get_main_grad_attr(param)
             grad = getattr(param, grad_attr, None)
             if grad is None:
@@ -979,6 +983,15 @@ def finalize_model_grads(
         model_chunk.finish_grad_sync(force_all_reduce=force_all_reduce)
     if config.timers is not None:
         config.timers('all-grads-sync').stop()
+
+    if getattr(config, "loop_ring_mtp_split_depth", 0):
+        # Reduce across stages last, after each DP group has formed its contribution.
+        # Reversing these two sums permits independent BF16 DP collectives on the
+        # stages to round differently before their Muon optimizers see the gradients.
+        for model_chunk in model:
+            module = get_attr_wrapped_model(model_chunk, "decoder", return_model_obj=True)
+            if module.mtp_process:
+                module.mtp_pipeline_replica.sum_gradients(module.mtp)
 
     # All-reduce t_embedder grads (for pp & vpp of DiT).
     if config.timers is not None:

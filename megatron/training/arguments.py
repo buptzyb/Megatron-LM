@@ -1484,10 +1484,10 @@ def validate_args(args, defaults={}):
                 'Dynamic context parallelism requires '
                 'sequence_packing_scheduler=default_dynamic_cp'
             )
-
-        dp_cp_size = args.data_parallel_size * args.context_parallel_size
-        # main (ea99fdfce) tightened this from `min <= dp_cp_size` to exact membership in
-        # the creatable dynamic CP group sizes, matching create_dynamic_dp_cp_groups().
+        # DCP schedules all independent sample owners and context partitions.
+        # data_parallel_size excludes GTP weight shards; batch_parallel_size
+        # includes the GTP ranks that own distinct samples.
+        dp_cp_size = args.batch_parallel_size * args.context_parallel_size
         from megatron.core.parallel_state import get_valid_dynamic_context_parallel_group_sizes
 
         valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(dp_cp_size)
@@ -1501,12 +1501,12 @@ def validate_args(args, defaults={}):
         import warnings
 
         warnings.warn(
-            f"Dynamic CP enabled: dp_size * context_parallel_size="
-            f"{args.data_parallel_size * args.context_parallel_size} "
+            f"Dynamic CP enabled: sample-owner count * context_parallel_size="
+            f"{dp_cp_size} "
             f"will be used as the maximum dynamic CP group size. "
             f"Dynamic CP groups will range from "
             f"min_dynamic_context_parallel_size={args.min_dynamic_context_parallel_size} "
-            f"to {args.data_parallel_size * args.context_parallel_size}."
+            f"to {dp_cp_size}."
         )
 
     if getattr(args, 'pad_packed_seq_alignment', None) is not None:
@@ -1851,11 +1851,11 @@ def validate_args(args, defaults={}):
         if args.sequence_packing_scheduler == 'dp_balanced':
             total_cp_ranks = args.context_parallel_size
         else:
-            total_cp_ranks = args.data_parallel_size * args.context_parallel_size
+            total_cp_ranks = args.batch_parallel_size * args.context_parallel_size
         # Match SFTDataset's CP/SP alignment: schedulers pack padded lengths,
         # which can exceed seq_length even for a single truncated sample.
         cp_divisor = (
-            args.data_parallel_size * args.context_parallel_size * 2
+            args.batch_parallel_size * args.context_parallel_size * 2
             if args.dynamic_context_parallel
             else (args.context_parallel_size * 2 if args.context_parallel_size > 1 else 1)
         )
@@ -1990,6 +1990,15 @@ def validate_args(args, defaults={}):
             args.use_layer_wise_distributed_optimizer = True
             args.use_distributed_optimizer = False
     will_be_layer_wise = args.use_layer_wise_distributed_optimizer
+    if getattr(args, "gtp_shard_replicated_optimizer", False):
+        if args.gtp_weight_remat_size <= 1:
+            raise ValueError("--gtp-shard-replicated-optimizer requires dense GTP > 1")
+        if not (will_be_layer_wise or args.use_distributed_optimizer):
+            raise ValueError("--gtp-shard-replicated-optimizer requires a distributed optimizer")
+        if args.use_megatron_fsdp or args.use_torch_fsdp2:
+            raise ValueError("GTP replica optimizer sharding requires MCore DDP")
+        if will_be_layer_wise and (args.use_layer_wise_param_layout or args.muon_tp_mode == "layer_sharded"):
+            raise ValueError("GTP replica optimizer sharding requires compact non-layer-sharded Muon")
     if args.optimizer not in ('sgd', 'adam'):
         if (
             args.optimizer == 'muon'
@@ -2987,7 +2996,6 @@ def _add_network_size_args(parser):
         "variable_seq_lengths",
         "batch_p2p_comm",
         "batch_p2p_sync",
-        "deallocate_pipeline_outputs",
         "cpu_offloading",
         "cpu_offloading_activations",
         "cpu_offloading_weights",
@@ -3007,7 +3015,6 @@ def _add_network_size_args(parser):
         "moe_token_dropping",
         "cuda_graph_use_single_mempool",
         "cuda_graph_retain_backward_graph",
-        "disable_parameter_transpose_cache",
         "inference_sampling_seed",
         "use_inference_optimized_layers",
         "heterogeneous_block_specs",
@@ -3035,6 +3042,7 @@ def _add_network_size_args(parser):
         # incompatible defaults in dataclass
         "gradient_accumulation_fusion",
         "overlap_p2p_comm",
+        "deallocate_pipeline_outputs",
         "attention_softmax_in_fp32",
         "masked_softmax_fusion",
         "persist_layer_norm",
@@ -4199,10 +4207,26 @@ def _add_distributed_args(parser):
         dest='overlap_p2p_comm',
     )
     group.add_argument(
+        '--no-deallocate-pipeline-outputs',
+        action='store_true',
+        help='Keep pipeline outputs until backward. This increases activation memory and '
+        'allows asynchronous forward sends to finish without an immediate wait to free storage.',
+    )
+    group.add_argument(
         '--overlap-grad-reduce',
         action='store_true',
         default=False,
         help='If set, overlap DDP grad reduce.',
+    )
+    group.add_argument(
+        '--expert-only-grad-reduce-overlap',
+        action='store_true',
+        help='Limit overlapped DDP gradient reduction to routed expert weights.',
+    )
+    group.add_argument(
+        '--expert-large-param-gather',
+        action='store_true',
+        help='Gather updated expert weights independently of small gradient buckets.',
     )
     group.add_argument(
         '--ddp-num-buckets',
@@ -4494,6 +4518,12 @@ def _add_distributed_args(parser):
         default=None,
         help="Pad packed THD inputs to a CP-local multiple or 'max'. "
         "MXFP8 additionally aligns to 32 tokens after SP sharding.",
+    )
+    group.add_argument(
+        '--gtp-shard-replicated-optimizer',
+        action='store_true',
+        help='Shard optimizer state of replicated dense weights across DP x CP x GTP. '
+        'Keep GTP weight shards and expert weights in their native optimizer groups.',
     )
     group.add_argument(
         '--use-layer-wise-param-layout',

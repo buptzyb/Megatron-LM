@@ -495,6 +495,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         )
         optimizer.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
+            moe_megakernel_backend=transformer.moe_megakernel_backend,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
         )
         self.scheduler.validate_run(
@@ -721,7 +722,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is not None:
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
-            data_parallel_size = self.get_data_parallel_size()
+            # Dataset alignment follows independent sample owners, not weight replicas.
+            data_parallel_size = self.get_batch_parallel_size()
             if dataset.data_parallel_size not in (1, data_parallel_size):
                 raise ValueError(
                     f"data.dataset.data_parallel_size={dataset.data_parallel_size} disagrees with "
